@@ -1,0 +1,1232 @@
+"""
+Housing Price Prediction & Clustering Application
+A comprehensive Streamlit app for:
+- Exploratory Data Analysis
+- Multi-algorithm price prediction (KNN, Linear, Ridge, Random Forest, Gradient Boosting, SVR)
+- DBSCAN clustering for housing segments
+- Single property price prediction
+"""
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
+import plotly.graph_objects as go
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.svm import SVR
+from sklearn.cluster import DBSCAN
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set page configuration
+st.set_page_config(
+    page_title="Housing Price Prediction",
+    page_icon="🏠",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Custom CSS for better styling
+st.markdown("""
+    <style>
+    .main-header {
+        font-size: 2.5rem;
+        font-weight: bold;
+        color: #1f77b4;
+        text-align: center;
+        margin-bottom: 1rem;
+    }
+    .section-header {
+        font-size: 1.8rem;
+        font-weight: bold;
+        color: #2c3e50;
+        margin-top: 2rem;
+        margin-bottom: 1rem;
+        border-bottom: 2px solid #1f77b4;
+    }
+    .metric-card {
+        background-color: #f0f2f6;
+        padding: 1rem;
+        border-radius: 0.5rem;
+        margin: 0.5rem 0;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+
+# ==================== HELPER FUNCTIONS ====================
+
+@st.cache_data
+def create_demo_data():
+    """Create a small synthetic dataset for demo purposes"""
+    np.random.seed(42)
+    n_samples = 100
+    
+    cities = ['Birmingham', 'Montgomery', 'Mobile', 'Huntsville', 'Tuscaloosa']
+    property_types = ['Single Family', 'Condo', 'Townhouse', 'Multi-Family']
+    statuses = ['Sold', 'Pending', 'Active']
+    neighborhoods = ['Downtown', 'Suburban', 'Rural', 'Uptown', 'Lakefront']
+    
+    data = {
+        'Property_ID': [f'PROP_{i:05d}' for i in range(n_samples)],
+        'City': np.random.choice(cities, n_samples),
+        'Year': np.random.randint(2020, 2026, n_samples),
+        'Bedrooms': np.random.randint(1, 6, n_samples),
+        'Bathrooms': np.random.choice([1, 1.5, 2, 2.5, 3, 3.5, 4], n_samples),
+        'SqFt': np.random.randint(800, 4500, n_samples),
+        'Property_Type': np.random.choice(property_types, n_samples),
+        'Lot_Size_Acres': np.random.uniform(0.1, 2.5, n_samples).round(2),
+        'Days_on_Market': np.random.randint(1, 180, n_samples),
+        'Status': np.random.choice(statuses, n_samples),
+        'HOA_Fees': np.random.uniform(0, 500, n_samples).round(2),
+        'Year_Built': np.random.randint(1950, 2024, n_samples),
+        'Renovated_Year': np.random.choice([np.nan] + list(range(2000, 2024)), n_samples),
+        'Garage_Size': np.random.randint(0, 4, n_samples),
+        'School_Rating': np.random.randint(1, 11, n_samples),
+        'Seller_ID': [f'SELLER_{i:04d}' for i in np.random.randint(1, 50, n_samples)],
+        'Agent_ID': [f'AGENT_{i:03d}' for i in np.random.randint(1, 20, n_samples)],
+        'Latitude': np.random.uniform(30.5, 35.0, n_samples).round(4),
+        'Longitude': np.random.uniform(-88.5, -85.0, n_samples).round(4),
+        'Zip_Code': [f'{z:05d}' for z in np.random.randint(35000, 36999, n_samples)],
+        'Neighborhood': np.random.choice(neighborhoods, n_samples),
+        'Street_Address': [f'{np.random.randint(100, 9999)} Main St' for _ in range(n_samples)],
+        'Description': ['Beautiful home' for _ in range(n_samples)]
+    }
+    
+    df = pd.DataFrame(data)
+    
+    # Generate realistic price based on features
+    base_price = 100000
+    df['Price'] = (
+        base_price +
+        df['SqFt'] * 100 +
+        df['Bedrooms'] * 15000 +
+        df['Bathrooms'] * 20000 +
+        df['Lot_Size_Acres'] * 30000 +
+        df['Garage_Size'] * 10000 +
+        df['School_Rating'] * 8000 +
+        np.random.normal(0, 20000, n_samples)
+    )
+    df['Price'] = df['Price'].clip(lower=50000).round(2)
+    
+    return df
+
+
+@st.cache_data
+def load_data(uploaded_file):
+    """Load data from uploaded CSV file"""
+    try:
+        df = pd.read_csv(uploaded_file)
+        return df, None
+    except Exception as e:
+        return None, str(e)
+
+
+def clean_data(df):
+    """Basic data cleaning"""
+    # Create a copy
+    df_clean = df.copy()
+    
+    # Drop duplicates
+    initial_rows = len(df_clean)
+    df_clean = df_clean.drop_duplicates()
+    duplicates_removed = initial_rows - len(df_clean)
+    
+    # Store original missing counts
+    missing_before = df_clean.isnull().sum().sum()
+    
+    # Handle missing values
+    numeric_cols = df_clean.select_dtypes(include=[np.number]).columns
+    categorical_cols = df_clean.select_dtypes(include=['object']).columns
+    
+    # Fill numeric with median
+    for col in numeric_cols:
+        if df_clean[col].isnull().sum() > 0:
+            df_clean[col].fillna(df_clean[col].median(), inplace=True)
+    
+    # Fill categorical with mode
+    for col in categorical_cols:
+        if df_clean[col].isnull().sum() > 0:
+            df_clean[col].fillna(df_clean[col].mode()[0] if len(df_clean[col].mode()) > 0 else 'Unknown', inplace=True)
+    
+    missing_after = df_clean.isnull().sum().sum()
+    
+    return df_clean, duplicates_removed, missing_before, missing_after
+
+
+def get_feature_columns(df):
+    """Define which columns to use as features and which to exclude"""
+    exclude_cols = ['Property_ID', 'Seller_ID', 'Agent_ID', 'Street_Address', 'Description', 'Price']
+    
+    # Get all columns except excluded ones
+    available_features = [col for col in df.columns if col not in exclude_cols]
+    
+    return available_features
+
+
+def build_preprocessing_pipeline(X, categorical_features, numeric_features):
+    """Build preprocessing pipeline with ColumnTransformer"""
+    # Numeric transformer
+    numeric_transformer = Pipeline(steps=[
+        ('scaler', StandardScaler())
+    ])
+    
+    # Categorical transformer
+    categorical_transformer = Pipeline(steps=[
+        ('onehot', OneHotEncoder(handle_unknown='ignore', sparse_output=False))
+    ])
+    
+    # Combine transformers
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('num', numeric_transformer, numeric_features),
+            ('cat', categorical_transformer, categorical_features)
+        ],
+        remainder='drop'
+    )
+    
+    return preprocessor
+
+
+def get_model(model_name, params):
+    """Get model instance based on name and parameters"""
+    if model_name == 'K-Nearest Neighbors':
+        return KNeighborsRegressor(
+            n_neighbors=params['n_neighbors'],
+            weights=params['weights'],
+            metric=params['metric']
+        )
+    elif model_name == 'Linear Regression':
+        return LinearRegression()
+    elif model_name == 'Ridge Regression':
+        return Ridge(alpha=params['alpha'])
+    elif model_name == 'Random Forest':
+        return RandomForestRegressor(
+            n_estimators=params['n_estimators'],
+            max_depth=params['max_depth'] if params['max_depth'] > 0 else None,
+            random_state=42
+        )
+    elif model_name == 'Gradient Boosting':
+        return GradientBoostingRegressor(
+            n_estimators=params['n_estimators'],
+            learning_rate=params['learning_rate'],
+            max_depth=params['max_depth'],
+            random_state=42
+        )
+    elif model_name == 'Support Vector Regressor':
+        return SVR(
+            C=params['C'],
+            kernel='rbf',
+            gamma='scale'
+        )
+
+
+def train_model(X_train, X_test, y_train, y_test, preprocessor, model, model_name):
+    """Train a model and return predictions and metrics"""
+    # Create pipeline
+    pipeline = Pipeline(steps=[
+        ('preprocessor', preprocessor),
+        ('model', model)
+    ])
+    
+    # Train
+    pipeline.fit(X_train, y_train)
+    
+    # Predict
+    y_pred_train = pipeline.predict(X_train)
+    y_pred_test = pipeline.predict(X_test)
+    
+    # Calculate metrics
+    mae = mean_absolute_error(y_test, y_pred_test)
+    rmse = np.sqrt(mean_squared_error(y_test, y_pred_test))
+    r2 = r2_score(y_test, y_pred_test)
+    
+    train_r2 = r2_score(y_train, y_pred_train)
+    
+    metrics = {
+        'Model': model_name,
+        'MAE': mae,
+        'RMSE': rmse,
+        'R²': r2,
+        'Train R²': train_r2
+    }
+    
+    return pipeline, y_pred_test, metrics
+
+
+def get_feature_importance(pipeline, feature_names):
+    """Extract feature importance from tree-based models"""
+    model = pipeline.named_steps['model']
+    
+    if hasattr(model, 'feature_importances_'):
+        # Get feature names after preprocessing
+        preprocessor = pipeline.named_steps['preprocessor']
+        
+        # Get feature names from transformers
+        feature_names_out = []
+        
+        for name, transformer, features in preprocessor.transformers_:
+            if name == 'num':
+                feature_names_out.extend(features)
+            elif name == 'cat':
+                if hasattr(transformer.named_steps['onehot'], 'get_feature_names_out'):
+                    cat_features = transformer.named_steps['onehot'].get_feature_names_out(features)
+                    feature_names_out.extend(cat_features)
+        
+        importance = model.feature_importances_
+        
+        # Create dataframe
+        importance_df = pd.DataFrame({
+            'Feature': feature_names_out[:len(importance)],
+            'Importance': importance
+        }).sort_values('Importance', ascending=False)
+        
+        return importance_df
+    
+    return None
+
+
+def run_dbscan_clustering(df, features, eps, min_samples):
+    """Run DBSCAN clustering on selected features"""
+    # Prepare data
+    X = df[features].copy()
+    
+    # Handle missing values
+    X = X.fillna(X.median())
+    
+    # Scale features
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+    
+    # Run DBSCAN
+    dbscan = DBSCAN(eps=eps, min_samples=min_samples)
+    clusters = dbscan.fit_predict(X_scaled)
+    
+    return clusters, scaler
+
+
+# ==================== MAIN APP ====================
+
+def main():
+    # Title
+    st.markdown('<p class="main-header">🏠 Housing Price Prediction & Clustering</p>', unsafe_allow_html=True)
+    
+    # Initialize session state
+    if 'trained_models' not in st.session_state:
+        st.session_state.trained_models = {}
+    if 'cluster_labels' not in st.session_state:
+        st.session_state.cluster_labels = None
+    if 'df_processed' not in st.session_state:
+        st.session_state.df_processed = None
+    
+    # ==================== SIDEBAR ====================
+    st.sidebar.title("⚙️ Configuration")
+    
+    # File upload
+    st.sidebar.subheader("📁 Data Source")
+    uploaded_file = st.sidebar.file_uploader("Upload CSV file", type=['csv'])
+    use_demo = st.sidebar.checkbox("Use demo data", value=(uploaded_file is None))
+    
+    # Load data
+    if uploaded_file is not None:
+        df, error = load_data(uploaded_file)
+        if error:
+            st.error(f"Error loading file: {error}")
+            st.stop()
+        st.sidebar.success(f"✅ Loaded {len(df)} rows")
+    elif use_demo:
+        df = create_demo_data()
+        st.sidebar.info(f"📊 Using demo data ({len(df)} rows)")
+    else:
+        st.warning("⚠️ Please upload a CSV file or enable demo data")
+        st.stop()
+    
+    # Clean data
+    df_clean, dups_removed, missing_before, missing_after = clean_data(df)
+    
+    # Show cleaning stats
+    if dups_removed > 0 or missing_before > 0:
+        with st.sidebar.expander("🧹 Data Cleaning Stats"):
+            if dups_removed > 0:
+                st.write(f"Duplicates removed: {dups_removed}")
+            if missing_before > 0:
+                st.write(f"Missing values filled: {missing_before}")
+    
+    # Target selection
+    st.sidebar.subheader("🎯 Target Variable")
+    numeric_cols = [col for col in df_clean.columns if df_clean[col].dtype in [np.float64, np.int64]]
+    
+    if len(numeric_cols) == 0:
+        st.error("❌ No numeric columns found in the dataset. Please check your data.")
+        st.stop()
+    
+    # Find default index for Price column
+    default_index = 0
+    if 'Price' in numeric_cols:
+        default_index = numeric_cols.index('Price')
+    
+    target_col = st.sidebar.selectbox(
+        "Select target variable",
+        options=numeric_cols,
+        index=default_index
+    )
+    
+    # Feature selection
+    st.sidebar.subheader("🔧 Feature Selection")
+    available_features = get_feature_columns(df_clean)
+    
+    # Pre-select useful features
+    default_features = [f for f in available_features if f in [
+        'City', 'Year', 'Bedrooms', 'Bathrooms', 'SqFt', 'Property_Type',
+        'Lot_Size_Acres', 'Days_on_Market', 'HOA_Fees', 'Year_Built',
+        'Renovated_Year', 'Garage_Size', 'School_Rating', 'Latitude',
+        'Longitude', 'Zip_Code', 'Neighborhood'
+    ]]
+    
+    selected_features = st.sidebar.multiselect(
+        "Select features for modeling",
+        options=available_features,
+        default=default_features
+    )
+    
+    if len(selected_features) == 0:
+        st.error("Please select at least one feature")
+        st.stop()
+    
+    # Train-test split
+    st.sidebar.subheader("📊 Train-Test Split")
+    test_size = st.sidebar.slider("Test set size (%)", 10, 40, 20) / 100
+    
+    # Prepare data
+    X = df_clean[selected_features]
+    y = df_clean[target_col]
+    
+    # Identify numeric and categorical columns
+    numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+    categorical_features = X.select_dtypes(include=['object']).columns.tolist()
+    
+    # Split data
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=42
+    )
+    
+    # Build preprocessor
+    preprocessor = build_preprocessing_pipeline(X, categorical_features, numeric_features)
+    
+    # Model selection - Only K-NN and Linear Regression
+    st.sidebar.subheader("🤖 Model Selection")
+    model_options = [
+        'K-Nearest Neighbors',
+        'Linear Regression'
+    ]
+    
+    selected_model = st.sidebar.selectbox("Choose algorithm", model_options)
+    train_both = st.sidebar.checkbox("Train both models and compare", value=True)
+    
+    # Hyperparameters based on selected model
+    st.sidebar.subheader("⚡ Hyperparameters")
+    params = {}
+    
+    if selected_model == 'K-Nearest Neighbors':
+        params['n_neighbors'] = st.sidebar.slider("Number of neighbors", 1, 20, 5)
+        params['weights'] = st.sidebar.selectbox("Weights", ['uniform', 'distance'])
+        params['metric'] = st.sidebar.selectbox("Metric", ['minkowski', 'euclidean', 'manhattan'])
+    
+    # Training button
+    train_button = st.sidebar.button("🚀 Train Model", type="primary")
+    
+    # Clustering parameters
+    st.sidebar.subheader("🔍 DBSCAN Clustering")
+    
+    # Build list of available numeric features including target
+    clustering_options = numeric_features.copy()
+    if target_col not in clustering_options:
+        clustering_options.append(target_col)
+    
+    # Default clustering features
+    default_clustering = [f for f in ['Latitude', 'Longitude', target_col, 'SqFt'] if f in clustering_options]
+    
+    clustering_features = st.sidebar.multiselect(
+        "Features for clustering",
+        options=clustering_options,
+        default=default_clustering
+    )
+    
+    eps = st.sidebar.slider("eps (neighborhood radius)", 0.1, 5.0, 0.5, 0.1)
+    min_samples = st.sidebar.slider("min_samples", 2, 20, 5)
+    
+    cluster_button = st.sidebar.button("🔍 Run Clustering")
+    
+    # ==================== MAIN CONTENT ====================
+    
+    # Create tabs
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "📊 Data Overview",
+        "⚖️ Model Comparison (K-NN vs Linear)",
+        "🔍 Clustering",
+        "🏠 Price Prediction"
+    ])
+    
+    # ==================== TAB 1: DATA OVERVIEW ====================
+    with tab1:
+        st.markdown('<p class="section-header">Data Overview</p>', unsafe_allow_html=True)
+        
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Total Rows", f"{len(df_clean):,}")
+        with col2:
+            st.metric("Total Columns", len(df_clean.columns))
+        with col3:
+            st.metric("Features Selected", len(selected_features))
+        with col4:
+            st.metric("Target", target_col)
+        
+        # Show data
+        st.subheader("📋 Dataset Preview")
+        st.dataframe(df_clean.head(20), use_container_width=True)
+        
+        # Summary statistics
+        st.subheader("📈 Summary Statistics")
+        st.dataframe(df_clean[selected_features + [target_col]].describe(), use_container_width=True)
+        
+        # Visualizations
+        st.subheader("📊 Data Visualizations")
+        
+        viz_col1, viz_col2 = st.columns(2)
+        
+        with viz_col1:
+            # Price distribution
+            st.write("**Price Distribution**")
+            fig1, ax1 = plt.subplots(figsize=(8, 4))
+            ax1.hist(df_clean[target_col], bins=30, edgecolor='black', alpha=0.7)
+            ax1.set_xlabel(target_col)
+            ax1.set_ylabel('Frequency')
+            ax1.set_title(f'{target_col} Distribution')
+            st.pyplot(fig1)
+        
+        with viz_col2:
+            # SqFt vs Price scatter
+            if 'SqFt' in selected_features:
+                st.write("**SqFt vs Price**")
+                fig2, ax2 = plt.subplots(figsize=(8, 4))
+                ax2.scatter(df_clean['SqFt'], df_clean[target_col], alpha=0.5)
+                ax2.set_xlabel('SqFt')
+                ax2.set_ylabel(target_col)
+                ax2.set_title('SqFt vs Price')
+                st.pyplot(fig2)
+        
+        # Boxplot by category
+        if 'City' in selected_features:
+            st.write("**Price by City**")
+            fig3, ax3 = plt.subplots(figsize=(12, 5))
+            df_clean.boxplot(column=target_col, by='City', ax=ax3)
+            ax3.set_xlabel('City')
+            ax3.set_ylabel(target_col)
+            ax3.set_title('Price Distribution by City')
+            plt.suptitle('')
+            st.pyplot(fig3)
+        
+        # Map visualization if Lat/Lon available
+        if 'Latitude' in df_clean.columns and 'Longitude' in df_clean.columns:
+            st.write("**Geographic Distribution**")
+            fig_map = px.scatter_mapbox(
+                df_clean,
+                lat='Latitude',
+                lon='Longitude',
+                color=target_col,
+                size=target_col,
+                hover_data=selected_features[:5],
+                color_continuous_scale='Viridis',
+                zoom=6,
+                height=500
+            )
+            fig_map.update_layout(mapbox_style="open-street-map")
+            st.plotly_chart(fig_map, use_container_width=True)
+    
+    # ==================== TAB 2: MODEL COMPARISON ====================
+    with tab2:
+        st.markdown('<p class="section-header">K-NN vs Linear Regression Comparison</p>', unsafe_allow_html=True)
+        
+        if train_button:
+            if train_both:
+                # Train both K-NN and Linear Regression
+                st.info("🔄 Training K-NN and Linear Regression models...")
+                
+                all_results = []
+                progress_bar = st.progress(0)
+                
+                for idx, model_name in enumerate(model_options):
+                    # Get default parameters for each model
+                    model_params = {}
+                    if model_name == 'K-Nearest Neighbors':
+                        model_params = {'n_neighbors': 5, 'weights': 'uniform', 'metric': 'minkowski'}
+                    # Linear Regression has no params
+                    
+                    model = get_model(model_name, model_params)
+                    pipeline, y_pred, metrics = train_model(
+                        X_train, X_test, y_train, y_test,
+                        preprocessor, model, model_name
+                    )
+                    
+                    st.session_state.trained_models[model_name] = {
+                        'pipeline': pipeline,
+                        'predictions': y_pred,
+                        'metrics': metrics
+                    }
+                    
+                    all_results.append(metrics)
+                    progress_bar.progress((idx + 1) / len(model_options))
+                
+                st.success("✅ Both models trained successfully!")
+                
+                # Detailed comparison section
+                st.subheader("📊 K-NN vs Linear Regression Comparison")
+                
+                # Side-by-side metrics
+                col1, col2 = st.columns(2)
+                
+                with col1:
+                    st.markdown("### 🔹 K-Nearest Neighbors")
+                    knn_metrics = all_results[0] if all_results[0]['Model'] == 'K-Nearest Neighbors' else all_results[1]
+                    st.metric("MAE", f"${knn_metrics['MAE']:,.2f}")
+                    st.metric("RMSE", f"${knn_metrics['RMSE']:,.2f}")
+                    st.metric("R² Score", f"{knn_metrics['R²']:.4f}")
+                    st.metric("Train R²", f"{knn_metrics['Train R²']:.4f}")
+                
+                with col2:
+                    st.markdown("### 📐 Linear Regression")
+                    lr_metrics = all_results[1] if all_results[1]['Model'] == 'Linear Regression' else all_results[0]
+                    st.metric("MAE", f"${lr_metrics['MAE']:,.2f}")
+                    st.metric("RMSE", f"${lr_metrics['RMSE']:,.2f}")
+                    st.metric("R² Score", f"{lr_metrics['R²']:.4f}")
+                    st.metric("Train R²", f"{lr_metrics['Train R²']:.4f}")
+                
+                # Comparison table
+                st.subheader("� Detailed Metrics Comparison")
+                results_df = pd.DataFrame(all_results)
+                
+                # Add winner column for each metric (lower is better for MAE/RMSE, higher is better for R²)
+                results_df['Best MAE'] = results_df['MAE'] == results_df['MAE'].min()
+                results_df['Best RMSE'] = results_df['RMSE'] == results_df['RMSE'].min()
+                results_df['Best R²'] = results_df['R²'] == results_df['R²'].max()
+                
+                # Format the display
+                display_df = results_df[['Model', 'MAE', 'RMSE', 'R²', 'Train R²']].copy()
+                st.dataframe(
+                    display_df.style.format({
+                        'MAE': '${:,.2f}',
+                        'RMSE': '${:,.2f}',
+                        'R²': '{:.4f}',
+                        'Train R²': '{:.4f}'
+                    }).background_gradient(subset=['R²'], cmap='RdYlGn'),
+                    use_container_width=True
+                )
+                
+                # Visual comparison charts
+                st.subheader("📊 Visual Comparison")
+                
+                fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+                
+                # MAE comparison
+                axes[0].bar(results_df['Model'], results_df['MAE'], color=['#1f77b4', '#ff7f0e'])
+                axes[0].set_title('Mean Absolute Error\n(Lower is Better)')
+                axes[0].set_ylabel('MAE ($)')
+                axes[0].tick_params(axis='x', rotation=45)
+                
+                # RMSE comparison
+                axes[1].bar(results_df['Model'], results_df['RMSE'], color=['#1f77b4', '#ff7f0e'])
+                axes[1].set_title('Root Mean Squared Error\n(Lower is Better)')
+                axes[1].set_ylabel('RMSE ($)')
+                axes[1].tick_params(axis='x', rotation=45)
+                
+                # R² comparison
+                axes[2].bar(results_df['Model'], results_df['R²'], color=['#1f77b4', '#ff7f0e'])
+                axes[2].set_title('R² Score\n(Higher is Better)')
+                axes[2].set_ylabel('R²')
+                axes[2].tick_params(axis='x', rotation=45)
+                
+                plt.tight_layout()
+                st.pyplot(fig)
+                
+                # Winner summary
+                st.subheader("🏆 Model Performance Summary")
+                best_r2_model = results_df.loc[results_df['R²'].idxmax(), 'Model']
+                best_mae_model = results_df.loc[results_df['MAE'].idxmin(), 'Model']
+                best_rmse_model = results_df.loc[results_df['RMSE'].idxmin(), 'Model']
+                
+                summary_col1, summary_col2, summary_col3 = st.columns(3)
+                with summary_col1:
+                    st.success(f"**Best R² Score:** {best_r2_model}")
+                with summary_col2:
+                    st.success(f"**Lowest MAE:** {best_mae_model}")
+                with summary_col3:
+                    st.success(f"**Lowest RMSE:** {best_rmse_model}")
+                
+            else:
+                # Train single selected model
+                st.info(f"🔄 Training {selected_model}...")
+                
+                model = get_model(selected_model, params)
+                pipeline, y_pred, metrics = train_model(
+                    X_train, X_test, y_train, y_test,
+                    preprocessor, model, selected_model
+                )
+                
+                st.session_state.trained_models[selected_model] = {
+                    'pipeline': pipeline,
+                    'predictions': y_pred,
+                    'metrics': metrics
+                }
+                
+                st.success(f"✅ {selected_model} trained successfully!")
+                
+                # Display metrics
+                st.subheader("📊 Model Performance")
+                col1, col2, col3, col4 = st.columns(4)
+                with col1:
+                    st.metric("MAE", f"${metrics['MAE']:,.2f}")
+                with col2:
+                    st.metric("RMSE", f"${metrics['RMSE']:,.2f}")
+                with col3:
+                    st.metric("R² Score", f"{metrics['R²']:.4f}")
+                with col4:
+                    st.metric("Train R²", f"{metrics['Train R²']:.4f}")
+        
+        # Show results if models are trained
+        if st.session_state.trained_models:
+            st.subheader("📈 Prediction Analysis")
+            
+            # Select which model to analyze
+            model_to_analyze = st.selectbox(
+                "Select model to analyze",
+                options=list(st.session_state.trained_models.keys())
+            )
+            
+            model_data = st.session_state.trained_models[model_to_analyze]
+            y_pred = model_data['predictions']
+            pipeline = model_data['pipeline']
+            
+            # Predicted vs Actual
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.write("**Predicted vs Actual**")
+                fig_pred, ax_pred = plt.subplots(figsize=(8, 6))
+                ax_pred.scatter(y_test, y_pred, alpha=0.5)
+                ax_pred.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], 'r--', lw=2)
+                ax_pred.set_xlabel('Actual Price')
+                ax_pred.set_ylabel('Predicted Price')
+                ax_pred.set_title(f'{model_to_analyze}: Predicted vs Actual')
+                st.pyplot(fig_pred)
+            
+            with col2:
+                st.write("**Residual Plot**")
+                residuals = y_test - y_pred
+                fig_res, ax_res = plt.subplots(figsize=(8, 6))
+                ax_res.scatter(y_pred, residuals, alpha=0.5)
+                ax_res.axhline(y=0, color='r', linestyle='--', lw=2)
+                ax_res.set_xlabel('Predicted Price')
+                ax_res.set_ylabel('Residuals')
+                ax_res.set_title('Residual Plot')
+                st.pyplot(fig_res)
+            
+            # Feature importance for tree-based models
+            if model_to_analyze in ['Random Forest', 'Gradient Boosting']:
+                st.write("**Feature Importance**")
+                importance_df = get_feature_importance(pipeline, selected_features)
+                
+                if importance_df is not None:
+                    # Show top 15 features
+                    top_features = importance_df.head(15)
+                    
+                    fig_imp, ax_imp = plt.subplots(figsize=(10, 6))
+                    ax_imp.barh(range(len(top_features)), top_features['Importance'])
+                    ax_imp.set_yticks(range(len(top_features)))
+                    ax_imp.set_yticklabels(top_features['Feature'])
+                    ax_imp.set_xlabel('Importance')
+                    ax_imp.set_title(f'Top 15 Feature Importances ({model_to_analyze})')
+                    ax_imp.invert_yaxis()
+                    st.pyplot(fig_imp)
+                    
+                    # Show table
+                    st.dataframe(importance_df, use_container_width=True)
+    
+    # ==================== TAB 3: CLUSTERING ====================
+    with tab3:
+        st.markdown('<p class="section-header">DBSCAN Clustering Analysis</p>', unsafe_allow_html=True)
+        
+        st.write("""
+        DBSCAN (Density-Based Spatial Clustering) identifies clusters based on density.
+        Properties close together in feature space are grouped together.
+        """)
+        
+        if len(clustering_features) == 0:
+            st.warning("⚠️ Please select at least one feature for clustering in the sidebar.")
+        else:
+            st.info(f"📊 Using features: {', '.join(clustering_features)}")
+            
+            if cluster_button:
+                st.info("🔄 Running DBSCAN clustering...")
+                
+                # Prepare clustering data (include target if not already in features)
+                cluster_df = df_clean.copy()
+                if target_col not in clustering_features:
+                    features_with_target = clustering_features + [target_col]
+                else:
+                    features_with_target = clustering_features
+                
+                clusters, scaler = run_dbscan_clustering(
+                    cluster_df,
+                    features_with_target,
+                    eps,
+                    min_samples
+                )
+                
+                st.session_state.cluster_labels = clusters
+                cluster_df['Cluster'] = clusters
+                st.session_state.df_processed = cluster_df
+                
+                st.success("✅ Clustering complete!")
+                
+                # Cluster statistics
+                unique_clusters = np.unique(clusters)
+                n_clusters = len(unique_clusters[unique_clusters != -1])
+                n_noise = np.sum(clusters == -1)
+                
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Number of Clusters", n_clusters)
+                with col2:
+                    st.metric("Noise Points", n_noise)
+                with col3:
+                    st.metric("Clustered Points", len(clusters) - n_noise)
+                
+                # Cluster distribution
+                st.subheader("📊 Cluster Distribution")
+                cluster_counts = pd.Series(clusters).value_counts().sort_index()
+                
+                fig_dist, ax_dist = plt.subplots(figsize=(10, 5))
+                ax_dist.bar(cluster_counts.index, cluster_counts.values, alpha=0.7)
+                ax_dist.set_xlabel('Cluster Label (-1 = Noise)')
+                ax_dist.set_ylabel('Count')
+                ax_dist.set_title('Cluster Size Distribution')
+                st.pyplot(fig_dist)
+            
+            # Show visualizations if clustering has been run
+            if st.session_state.cluster_labels is not None:
+                cluster_df = st.session_state.df_processed
+                
+                st.subheader("🗺️ Cluster Visualizations")
+                
+                # Geographic visualization if available
+                if 'Latitude' in cluster_df.columns and 'Longitude' in cluster_df.columns:
+                    st.write("**Geographic Clusters**")
+                    fig_geo = px.scatter_mapbox(
+                        cluster_df,
+                        lat='Latitude',
+                        lon='Longitude',
+                        color='Cluster',
+                        hover_data=[target_col, 'SqFt'] if 'SqFt' in cluster_df.columns else [target_col],
+                        color_continuous_scale='Viridis',
+                        zoom=6,
+                        height=500,
+                        title='Property Clusters by Location'
+                    )
+                    fig_geo.update_layout(mapbox_style="open-street-map")
+                    st.plotly_chart(fig_geo, use_container_width=True)
+                
+                # SqFt vs Price by cluster
+                if 'SqFt' in cluster_df.columns:
+                    st.write("**SqFt vs Price by Cluster**")
+                    fig_scatter = px.scatter(
+                        cluster_df,
+                        x='SqFt',
+                        y=target_col,
+                        color='Cluster',
+                        title='Property Clusters: SqFt vs Price',
+                        height=500
+                    )
+                    st.plotly_chart(fig_scatter, use_container_width=True)
+                
+                # Cluster analysis
+                st.subheader("📋 Cluster Characteristics")
+                
+                # Filter by cluster
+                selected_cluster = st.selectbox(
+                    "Select cluster to analyze",
+                    options=sorted(cluster_df['Cluster'].unique())
+                )
+                
+                cluster_data = cluster_df[cluster_df['Cluster'] == selected_cluster]
+                
+                col1, col2 = st.columns(2)
+                
+                with col1:
+                    st.write(f"**Cluster {selected_cluster} Statistics**")
+                    st.write(f"Number of properties: {len(cluster_data)}")
+                    if target_col in cluster_data.columns:
+                        st.write(f"Average {target_col}: ${cluster_data[target_col].mean():,.2f}")
+                        st.write(f"Median {target_col}: ${cluster_data[target_col].median():,.2f}")
+                    if 'SqFt' in cluster_data.columns:
+                        st.write(f"Average SqFt: {cluster_data['SqFt'].mean():,.0f}")
+                
+                with col2:
+                    st.write("**Sample Properties**")
+                    st.dataframe(cluster_data.head(10), use_container_width=True)
+    
+    # ==================== TAB 4: PRICE PREDICTION ====================
+    with tab4:
+        st.markdown('<p class="section-header">Price Prediction & Future Forecast</p>', unsafe_allow_html=True)
+        
+        if not st.session_state.trained_models:
+            st.warning("⚠️ Please train a model first in the 'Model Training' tab.")
+        else:
+            # ========== SECTION 1: HISTORICAL TRENDS & FUTURE FORECAST ==========
+            st.subheader("📈 Historical Trends & Future Forecast (2026-2027)")
+            
+            if 'Year' in df_clean.columns:
+                # Calculate average price by year
+                yearly_avg = df_clean.groupby('Year')[target_col].agg(['mean', 'median', 'count']).reset_index()
+                yearly_avg.columns = ['Year', 'Average Price', 'Median Price', 'Count']
+                
+                # Select model for forecasting
+                forecast_model = st.selectbox(
+                    "Select model for forecasting",
+                    options=list(st.session_state.trained_models.keys()),
+                    key="forecast_model"
+                )
+                
+                # Generate future predictions for 2026 and 2027
+                if st.button("🔮 Generate 2026-2027 Forecast", type="primary"):
+                    st.info("Generating predictions for 2026 and 2027 using typical property characteristics...")
+                    
+                    # Get the trained pipeline
+                    pipeline = st.session_state.trained_models[forecast_model]['pipeline']
+                    
+                    # Create typical property profiles for each future year
+                    future_predictions = []
+                    
+                    for future_year in [2026, 2027]:
+                        # Sample multiple property configurations
+                        sample_size = min(100, len(df_clean))
+                        sample_props = df_clean.sample(n=sample_size, random_state=42)
+                        
+                        # Create future data by taking sample properties and updating Year
+                        future_data = sample_props[selected_features].copy()
+                        if 'Year' in future_data.columns:
+                            future_data['Year'] = future_year
+                        
+                        # Predict prices
+                        try:
+                            predictions = pipeline.predict(future_data)
+                            # Filter out negative/unrealistic predictions
+                            valid_predictions = predictions[(predictions > 0) & (predictions < 1000000)]
+                            
+                            if len(valid_predictions) > 0:
+                                future_predictions.append({
+                                    'Year': future_year,
+                                    'Average Price': valid_predictions.mean(),
+                                    'Median Price': np.median(valid_predictions),
+                                    'Count': len(valid_predictions)
+                                })
+                        except:
+                            st.warning(f"Could not generate valid predictions for {future_year}")
+                    
+                    # Combine historical and future data
+                    if future_predictions:
+                        future_df = pd.DataFrame(future_predictions)
+                        combined_data = pd.concat([yearly_avg, future_df], ignore_index=True)
+                        
+                        # Create visualization
+                        fig, ax = plt.subplots(figsize=(12, 6))
+                        
+                        # Plot historical data
+                        historical = combined_data[combined_data['Year'] <= 2025]
+                        future = combined_data[combined_data['Year'] > 2025]
+                        
+                        ax.plot(historical['Year'], historical['Average Price'], 
+                               marker='o', linewidth=2, markersize=8, label='Historical Avg', color='#1f77b4')
+                        ax.plot(historical['Year'], historical['Median Price'], 
+                               marker='s', linewidth=2, markersize=8, label='Historical Median', color='#ff7f0e', linestyle='--')
+                        
+                        # Plot future predictions
+                        if not future.empty:
+                            ax.plot(future['Year'], future['Average Price'], 
+                                   marker='o', linewidth=2, markersize=10, label='Forecast Avg (2026-2027)', 
+                                   color='#2ca02c', linestyle=':')
+                            ax.plot(future['Year'], future['Median Price'], 
+                                   marker='s', linewidth=2, markersize=10, label='Forecast Median (2026-2027)', 
+                                   color='#d62728', linestyle=':')
+                        
+                        ax.set_xlabel('Year', fontsize=12, fontweight='bold')
+                        ax.set_ylabel('Price ($)', fontsize=12, fontweight='bold')
+                        ax.set_title('Housing Price Trends: Historical Data & Future Forecast', fontsize=14, fontweight='bold')
+                        ax.legend(loc='best')
+                        ax.grid(True, alpha=0.3)
+                        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'${x/1000:.0f}K'))
+                        
+                        st.pyplot(fig)
+                        
+                        # Show data table
+                        st.subheader("📊 Year-by-Year Breakdown")
+                        display_df = combined_data.copy()
+                        display_df['Type'] = display_df['Year'].apply(lambda x: '📜 Historical' if x <= 2025 else '🔮 Forecast')
+                        display_df['Average Price'] = display_df['Average Price'].apply(lambda x: f"${x:,.2f}")
+                        display_df['Median Price'] = display_df['Median Price'].apply(lambda x: f"${x:,.2f}")
+                        
+                        st.dataframe(display_df[['Year', 'Type', 'Average Price', 'Median Price', 'Count']], 
+                                   use_container_width=True)
+                        
+                        # Show forecast insights
+                        if not future.empty:
+                            st.subheader("💡 Forecast Insights")
+                            col1, col2, col3 = st.columns(3)
+                            
+                            last_historical = historical.iloc[-1]['Average Price']
+                            future_2026 = future[future['Year'] == 2026]['Average Price'].values[0] if 2026 in future['Year'].values else None
+                            future_2027 = future[future['Year'] == 2027]['Average Price'].values[0] if 2027 in future['Year'].values else None
+                            
+                            with col1:
+                                st.metric("2025 Avg Price", f"${last_historical:,.0f}")
+                            
+                            with col2:
+                                if future_2026:
+                                    change = ((future_2026 - last_historical) / last_historical) * 100
+                                    st.metric("2026 Forecast", f"${future_2026:,.0f}", f"{change:+.1f}%")
+                            
+                            with col3:
+                                if future_2027:
+                                    change = ((future_2027 - last_historical) / last_historical) * 100
+                                    st.metric("2027 Forecast", f"${future_2027:,.0f}", f"{change:+.1f}%")
+                    else:
+                        st.error("Could not generate reliable forecasts. The model may not be suitable for time-based predictions.")
+            
+            st.markdown("---")
+            
+            # ========== SECTION 2: SINGLE PROPERTY PREDICTION ==========
+            st.subheader("🏠 Single Property Price Prediction")
+            st.info("Enter property details to predict the price for a specific property")
+            
+            # Select model for prediction
+            pred_model = st.selectbox(
+                "Select model for prediction",
+                options=list(st.session_state.trained_models.keys()),
+                key="single_pred_model"
+            )
+            
+            # Create simple input form
+            st.markdown("**📝 Property Information**")
+            
+            # Create columns for cleaner layout
+            col1, col2 = st.columns(2)
+            
+            input_data = {}
+            
+            # Required essential fields only
+            with col1:
+                st.markdown("**Basic Details**")
+                
+                # Year
+                if 'Year' in selected_features:
+                    input_data['Year'] = st.number_input(
+                        "Year",
+                        min_value=2020,
+                        max_value=2027,
+                        value=2026,
+                        help="Year of listing/prediction"
+                    )
+                
+                # Property Type
+                if 'Property_Type' in selected_features:
+                    unique_types = sorted(df_clean['Property_Type'].unique())
+                    input_data['Property_Type'] = st.selectbox(
+                        "Property Type",
+                        options=unique_types,
+                        help="Type of property"
+                    )
+                
+                # Zip Code
+                if 'Zip_Code' in selected_features:
+                    unique_zips = sorted(df_clean['Zip_Code'].unique())
+                    input_data['Zip_Code'] = st.selectbox(
+                        "Zip Code",
+                        options=unique_zips,
+                        help="Property location zip code"
+                    )
+                
+                # Year Built
+                if 'Year_Built' in selected_features:
+                    input_data['Year_Built'] = st.number_input(
+                        "Year Built",
+                        min_value=1900,
+                        max_value=2027,
+                        value=2010,
+                        help="Year the property was built"
+                    )
+            
+            with col2:
+                st.markdown("**Property Specifications**")
+                
+                # Square Feet (Size)
+                if 'SqFt' in selected_features:
+                    input_data['SqFt'] = st.number_input(
+                        "Square Feet (Size)",
+                        min_value=500,
+                        max_value=10000,
+                        value=2000,
+                        step=100,
+                        help="Total square footage"
+                    )
+                
+                # Days on Market
+                if 'Days_on_Market' in selected_features:
+                    input_data['Days_on_Market'] = st.number_input(
+                        "Days on Market",
+                        min_value=1,
+                        max_value=365,
+                        value=30,
+                        help="How many days listed"
+                    )
+                
+                # Bedrooms
+                if 'Bedrooms' in selected_features:
+                    input_data['Bedrooms'] = st.number_input(
+                        "Bedrooms",
+                        min_value=1,
+                        max_value=8,
+                        value=3
+                    )
+                
+                # Bathrooms
+                if 'Bathrooms' in selected_features:
+                    input_data['Bathrooms'] = st.number_input(
+                        "Bathrooms",
+                        min_value=1.0,
+                        max_value=6.0,
+                        value=2.0,
+                        step=0.5,
+                        format="%.1f"
+                    )
+            
+            # Fill in remaining required features with reasonable defaults
+            st.markdown("---")
+            
+            # Auto-fill other features if they're required but not in the simple form
+            for feature in selected_features:
+                if feature not in input_data:
+                    if feature in categorical_features:
+                        # Use mode (most common value) for categorical
+                        input_data[feature] = df_clean[feature].mode()[0]
+                    else:
+                        # Use median for numeric features
+                        input_data[feature] = df_clean[feature].median()
+            
+            # Show what values will be used
+            with st.expander("ℹ️ View all features being used for prediction"):
+                st.json(input_data)
+            
+            # Predict button
+            if st.button("🔮 Predict Price", type="primary", use_container_width=True):
+                try:
+                    # Create input dataframe
+                    input_df = pd.DataFrame([input_data])
+                    
+                    # Get trained pipeline
+                    pipeline = st.session_state.trained_models[pred_model]['pipeline']
+                    
+                    # Make prediction
+                    predicted_price = pipeline.predict(input_df)[0]
+                    
+                    # Validate prediction - check for unrealistic values
+                    if predicted_price < 10000:
+                        st.error(f"⚠️ Warning: Predicted price (${predicted_price:,.2f}) seems too low. This may indicate:")
+                        st.write("- The year is too far in the future for accurate prediction")
+                        st.write("- Feature combination is unusual")
+                        st.write("- Try adjusting the Year closer to current data range (2020-2025)")
+                        st.write(f"\n**Predicted Value:** ${predicted_price:,.2f}")
+                    elif predicted_price < 0:
+                        st.error(f"❌ Error: Negative price predicted (${predicted_price:,.2f})")
+                        st.write("**Possible reasons:**")
+                        st.write("- Year 2026-2027 is beyond the training data range")
+                        st.write("- Model cannot reliably extrapolate to future years")
+                        st.write("\n**Recommendation:** Use Year 2024-2025 for more reliable predictions")
+                    else:
+                        # Valid prediction
+                        st.success(f"### Predicted Price: ${predicted_price:,.2f}")
+                        
+                        # Show breakdown
+                        col1, col2, col3 = st.columns(3)
+                        with col1:
+                            avg_price = df_clean[target_col].mean()
+                            diff = predicted_price - avg_price
+                            st.metric(
+                                "vs Average Price",
+                                f"${diff:,.0f}",
+                                f"{(diff/avg_price*100):.1f}%"
+                            )
+                        with col2:
+                            st.metric("Property Size", f"{input_data.get('SqFt', 'N/A')} sq ft")
+                        with col3:
+                            st.metric("Year", input_data.get('Year', 'N/A'))
+                
+                except Exception as e:
+                    st.error(f"❌ Prediction Error: {str(e)}")
+                    st.write("Please check your inputs and try again.")
+                
+                # Show comparison with similar properties
+                st.subheader("📊 Comparison with Dataset")
+                
+                # Find similar properties (by SqFt if available)
+                if 'SqFt' in input_data:
+                    similar_mask = (
+                        (df_clean['SqFt'] >= input_data['SqFt'] * 0.9) &
+                        (df_clean['SqFt'] <= input_data['SqFt'] * 1.1)
+                    )
+                    similar_properties = df_clean[similar_mask]
+                    
+                    if len(similar_properties) > 0:
+                        col1, col2, col3 = st.columns(3)
+                        with col1:
+                            st.metric("Similar Properties", len(similar_properties))
+                        with col2:
+                            st.metric("Average Price", f"${similar_properties[target_col].mean():,.2f}")
+                        with col3:
+                            st.metric("Median Price", f"${similar_properties[target_col].median():,.2f}")
+                        
+                        st.write("**Sample Similar Properties:**")
+                        st.dataframe(
+                            similar_properties[[target_col, 'SqFt'] + 
+                                             [f for f in ['Bedrooms', 'Bathrooms', 'City'] if f in similar_properties.columns]]
+                            .head(10),
+                            use_container_width=True
+                        )
+                
+                # Show feature importance if available
+                if pred_model in ['Random Forest', 'Gradient Boosting']:
+                    st.subheader("🎯 Key Factors")
+                    importance_df = get_feature_importance(pipeline, selected_features)
+                    if importance_df is not None:
+                        st.write("Most influential features for this prediction:")
+                        st.dataframe(importance_df.head(10), use_container_width=True)
+                
+                # Show cluster assignment if clustering was run
+                if st.session_state.cluster_labels is not None and st.session_state.df_processed is not None:
+                    st.subheader("🔍 Cluster Assignment")
+                    st.info("""
+                    Note: Cluster assignment for new properties requires re-running 
+                    the clustering algorithm with the new property included.
+                    """)
+
+
+# Run the app
+if __name__ == "__main__":
+    main()
